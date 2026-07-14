@@ -29,7 +29,10 @@ pub mod thumbwheel;
 pub mod write;
 
 pub use gesture::{CaptureChannel, CapturedInput, GestureError, run_capture_session};
-pub use hires_wheel::{set_scroll_inversion, set_scroll_inversion_on};
+pub use hires_wheel::{
+    ScrollState, get_scroll_state, get_scroll_state_on, heal_scroll_state, heal_scroll_state_on,
+    set_scroll_inversion, set_scroll_inversion_on,
+};
 pub use inventory::{Enumerator, InventoryError, enumerate};
 pub use pairing::{
     Click, DiscoveredDevice, PairingCommand, PairingError, PairingEvent, PairingReceiver,

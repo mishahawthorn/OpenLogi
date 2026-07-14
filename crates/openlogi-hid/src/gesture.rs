@@ -34,6 +34,14 @@ use crate::write::SharedChannel;
 /// whenever no session is connected.
 pub type CaptureChannel = Arc<RwLock<Option<SharedChannel>>>;
 
+/// HID++ 1.0 sub-id (carried in the v2.0 message's `feature_index` slot for a
+/// receiver notification) for a Unifying/Bolt device-connection event.
+const UNIFYING_CONNECTION_NOTIFICATION: u8 = 0x41;
+
+/// Bit set in a `0x41` notification's first payload byte when the wireless link
+/// is *not* established (i.e. a disconnect). Clear = the device is online.
+const LINK_NOT_ESTABLISHED: u8 = 1 << 6;
+
 /// One input captured from the active device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CapturedInput {
@@ -47,6 +55,12 @@ pub enum CapturedInput {
     /// wheel's `diverted_res` increments. Emitted only while the wheel is
     /// diverted to capture its click.
     Scroll(i16),
+    /// The device's wireless link (re-)established — a `0x41` device-connection
+    /// notification with the online bit set, seen on this session's channel.
+    /// The device resets its volatile HID++ settings (scroll invert, hi-res,
+    /// SmartShift) on this edge, so it is the cue to re-apply them *now* rather
+    /// than waiting for the next inventory poll to notice the drift.
+    DeviceLinkUp,
 }
 
 /// Why a capture session could not start (or had to stop).
@@ -130,6 +144,21 @@ pub async fn run_capture_session(
                 return;
             }
             let msg = v20::Message::from(raw);
+            // A `0x41` device-connection notification for this device with the
+            // link-established bit set (payload[0] bit6 clear) means the wireless
+            // link just came (back) up — and the firmware has reset its volatile
+            // HID++ settings. Signal it so the agent re-applies immediately
+            // instead of waiting up to a poll interval to notice the drift.
+            {
+                let h = msg.header();
+                if h.feature_index == UNIFYING_CONNECTION_NOTIFICATION
+                    && h.device_index == device_index
+                    && msg.extend_payload()[0] & LINK_NOT_ESTABLISHED == 0
+                {
+                    let _ = sink.send(CapturedInput::DeviceLinkUp);
+                    return;
+                }
+            }
             if let Some(idx) = reprog_index
                 && let Some(event) = reprog_controls::decode_event(&msg, device_index, idx)
             {

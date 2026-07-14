@@ -81,6 +81,7 @@ pub fn spawn(
     capture_channel: CaptureChannel,
     thumbwheel_sensitivity: ThumbwheelSensitivity,
     receiver_access: ReceiverAccess,
+    wake_tx: mpsc::UnboundedSender<()>,
 ) {
     thread::spawn(move || {
         let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -100,6 +101,7 @@ pub fn spawn(
             capture_channel,
             thumbwheel_sensitivity,
             receiver_access,
+            wake_tx,
         ));
     });
 }
@@ -151,6 +153,7 @@ async fn manage(
     capture_channel: CaptureChannel,
     thumbwheel_sensitivity: ThumbwheelSensitivity,
     receiver_access: ReceiverAccess,
+    wake_tx: mpsc::UnboundedSender<()>,
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel::<CapturedInput>();
     // (route, capture_thumbwheel, divert_gesture_button)
@@ -172,6 +175,13 @@ async fn manage(
     loop {
         tokio::select! {
             Some(input) = rx.recv() => {
+                // A device-link-up notification isn't a user input — it's the cue
+                // that the device reset its volatile settings, so forward it to the
+                // agent's reapply path instead of dispatching it as an action.
+                if matches!(input, CapturedInput::DeviceLinkUp) {
+                    let _ = wake_tx.send(());
+                    continue;
+                }
                 dispatch(
                     input,
                     &mut accumulators,
@@ -342,6 +352,9 @@ fn dispatch(
                 debug!(?button, "HID++ button with no binding — ignored");
             }
         }
+        // Handled before dispatch (forwarded to the wake channel); never reaches
+        // here, but the match must stay exhaustive.
+        CapturedInput::DeviceLinkUp => {}
         CapturedInput::Scroll(rotation) => {
             // Positive rotation is "up"; each direction has its own binding.
             let up = rotation >= 0;

@@ -124,7 +124,7 @@ pub async fn enumerate() -> Result<Vec<DeviceInventory>, InventoryError> {
     let mut enumerator = Enumerator::default();
     let mut attempt = 1u8;
     loop {
-        let (inventories, all_healthy) = enumerator.enumerate_reporting_health().await?;
+        let (inventories, all_healthy, _) = enumerator.enumerate_reporting_health().await?;
         if all_healthy || attempt >= ONESHOT_ATTEMPTS {
             return Ok(inventories);
         }
@@ -157,7 +157,21 @@ impl Enumerator {
     /// channel is reopened, so a transient HID++ glitch can't masquerade as
     /// "no devices" (#218) — see the node ledger.
     pub async fn enumerate(&mut self) -> Result<Vec<DeviceInventory>, InventoryError> {
-        self.enumerate_reporting_health().await.map(|(inv, _)| inv)
+        self.enumerate_reporting_health()
+            .await
+            .map(|(inv, _, _)| inv)
+    }
+
+    /// [`Self::enumerate`] plus whether any node woke from a nap this pass (a
+    /// ledger recovery). The polling watcher uses the flag to re-apply the
+    /// volatile settings a napping device drops — the wake is otherwise masked
+    /// by the ledger's last-good replay, so no offline→online transition fires.
+    pub async fn enumerate_with_recovery(
+        &mut self,
+    ) -> Result<(Vec<DeviceInventory>, bool), InventoryError> {
+        self.enumerate_reporting_health()
+            .await
+            .map(|(inv, _, recovered)| (inv, recovered))
     }
 
     /// [`Self::enumerate`] plus whether every probed node answered cleanly this
@@ -169,7 +183,7 @@ impl Enumerator {
     /// empty/partial list (#218).
     async fn enumerate_reporting_health(
         &mut self,
-    ) -> Result<(Vec<DeviceInventory>, bool), InventoryError> {
+    ) -> Result<(Vec<DeviceInventory>, bool, bool), InventoryError> {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         let candidates = enumerate_hidpp_devices().await?;
@@ -239,6 +253,9 @@ impl Enumerator {
         // Whether every node answered cleanly this pass. Drives the one-shot
         // `enumerate` retry; the ledger's own per-node replay is unaffected.
         let mut all_healthy = true;
+        // Whether any node woke from a nap this pass — the signal to re-apply
+        // volatile settings the device dropped while napping.
+        let mut any_recovered = false;
         for (node, result) in results {
             let probe = if let Ok(probe) = result {
                 probe
@@ -253,6 +270,7 @@ impl Enumerator {
             all_healthy &= probe.healthy;
             outcomes.extend(probe.outcomes);
             let settled = self.ledger.settle(&node, probe.healthy, probe.inventory);
+            any_recovered |= settled.recovered;
             if settled.evict_channel && self.channels.remove(&node).is_some() {
                 warn!("node probe keeps failing — dropping its channel to reopen next tick");
             }
@@ -281,7 +299,7 @@ impl Enumerator {
             }
         }
         self.evict_unseen(&seen_keys);
-        Ok((inventories, all_healthy))
+        Ok((inventories, all_healthy, any_recovered))
     }
 
     /// Drop cache entries for devices not seen this tick, after a short grace so

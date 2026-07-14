@@ -229,6 +229,29 @@ impl Orchestrator {
         self.reapply_all_next_refresh = true;
     }
 
+    /// Fire a read-only wheel-drift audit for the currently selected online
+    /// device (instrumentation for the settings-desync investigation). Cheap:
+    /// one `0x2121` read on the capture channel, logged as `WHEEL DRIFT` when
+    /// the hardware state has diverged from config. No write.
+    pub fn audit_current_wheel(&self) {
+        let Some(dev) = self.devices.get(self.current) else {
+            return;
+        };
+        if !dev.online {
+            return;
+        }
+        let route = dev
+            .capabilities
+            .is_some_and(|capabilities| capabilities.scroll_inversion)
+            .then(|| dev.route.clone())
+            .flatten();
+        crate::hardware::audit_wheel_drift_in_background(
+            Some(&self.shared.capture_channel),
+            route,
+            self.config.invert_scroll(&dev.config_key),
+        );
+    }
+
     /// Push the persisted volatile settings (lighting, sensor DPI, SmartShift)
     /// to one device, fire-and-forget on background threads. Reuses the
     /// capture session's channel when it already points at the device, like
@@ -238,12 +261,17 @@ impl Orchestrator {
             return;
         };
         let key = &dev.config_key;
+        // Reapply runs on a reconnect / system wake / nap-recovery — exactly when
+        // the wheel may have latched into a corrupt reversed+hi-res state that
+        // still reports the configured invert flag. Force the write so it heals
+        // that instead of short-circuiting on the lying read-back.
         crate::hardware::write_scroll_inversion_in_background(
             Some(&self.shared.capture_channel),
             dev.capabilities
                 .is_some_and(|capabilities| capabilities.scroll_inversion)
                 .then_some(route.clone()),
             self.config.invert_scroll(key),
+            true,
         );
         if let Some(lighting) = self.config.lighting(key).filter(|l| l.enabled) {
             crate::hardware::set_lighting_in_background(Some(route.clone()), &lighting);
@@ -286,6 +314,9 @@ impl Orchestrator {
                     .then(|| dev.route.clone())
                     .flatten(),
                 self.config.invert_scroll(&dev.config_key),
+                // Config/foreground-app reload path — cheap idempotent write; the
+                // healing force is reserved for the reapply-on-reconnect path.
+                false,
             );
         }
     }

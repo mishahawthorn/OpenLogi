@@ -47,6 +47,13 @@ pub(crate) struct SettledNode {
     /// reopens it. `true` on every failed tick from [`CHANNEL_EVICT_AFTER`]
     /// onwards, so a persistently sick node keeps getting a fresh channel.
     pub evict_channel: bool,
+    /// `true` on the tick a node's probe answers again after one or more
+    /// consecutive failures — i.e. a device woke from an idle HID++ nap. The
+    /// nap is otherwise invisible to consumers (the ledger replays last-good
+    /// through it), so this is the only signal that volatile device settings —
+    /// which the device drops while napping — need re-applying (#189 covers the
+    /// observable offline→online case; this covers the ledger-masked one).
+    pub recovered: bool,
 }
 
 /// Tracks, per HID node, the last completed inventory and how many
@@ -83,7 +90,10 @@ impl<K: Eq + Hash + Clone> NodeLedger<K> {
         live: Option<DeviceInventory>,
     ) -> SettledNode {
         if healthy {
-            self.failures.remove(node);
+            // A node that had accumulated failures is answering again: it woke
+            // from a nap (or reconnected). Report the edge so volatile settings
+            // get re-applied — the device drops them while napping.
+            let recovered = self.failures.remove(node).is_some();
             let inventory = if let Some(inv) = live {
                 self.last_good.insert(node.clone(), inv.clone());
                 Some(inv)
@@ -94,6 +104,7 @@ impl<K: Eq + Hash + Clone> NodeLedger<K> {
             return SettledNode {
                 inventory,
                 evict_channel: false,
+                recovered,
             };
         }
 
@@ -121,6 +132,7 @@ impl<K: Eq + Hash + Clone> NodeLedger<K> {
         SettledNode {
             inventory,
             evict_channel: failures >= CHANNEL_EVICT_AFTER,
+            recovered: false,
         }
     }
 
@@ -162,6 +174,20 @@ mod tests {
             let settled = ledger.settle(&1, false, None);
             assert_eq!(receiver_name(settled.inventory.as_ref()), Some("bolt"));
         }
+    }
+
+    #[test]
+    fn healthy_after_failures_reports_recovered_once() {
+        let mut ledger = NodeLedger::default();
+        // First sighting is not a recovery — no prior failures.
+        assert!(!ledger.settle(&1, true, Some(inventory("bolt"))).recovered);
+        // A masked nap: a couple of failures within grace, still no recovery yet.
+        assert!(!ledger.settle(&1, false, None).recovered);
+        assert!(!ledger.settle(&1, false, None).recovered);
+        // Waking (healthy again) is the recovery edge — fires exactly once.
+        assert!(ledger.settle(&1, true, Some(inventory("bolt"))).recovered);
+        // Steady healthy ticks are not recoveries.
+        assert!(!ledger.settle(&1, true, Some(inventory("bolt"))).recovered);
     }
 
     #[test]

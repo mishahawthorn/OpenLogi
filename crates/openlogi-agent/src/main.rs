@@ -148,6 +148,11 @@ async fn run(config: Config) {
     // wheel) needs no Accessibility permission — start it up front. It reads the
     // shared maps and dispatches bound actions itself; the two pairing flags let
     // it release its capture session while a pairing session owns the receiver.
+    // The capture session signals here the instant it sees a device-link-up
+    // (`0x41`) notification — the edge on which the firmware resets its volatile
+    // settings — so we re-apply immediately instead of waiting for the drift
+    // audit's next tick to notice.
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     watchers::gesture::spawn(
         shared.hook_maps.clone(),
         shared.gesture_bindings.clone(),
@@ -155,10 +160,16 @@ async fn run(config: Config) {
         shared.capture_channel.clone(),
         shared.thumbwheel_sensitivity.clone(),
         shared.receiver_access.clone(),
+        wake_tx,
     );
 
     let mut inventory_rx = watchers::inventory::spawn(Duration::from_secs(2));
     let mut app_rx = watchers::foreground_app::spawn(Duration::from_secs(1));
+    // Read-only wheel-drift audit (settings-desync investigation): every few
+    // seconds, read the active device's actual 0x2121 wheel state and log when
+    // it has diverged from config. Fires during active use, which is exactly
+    // when the corruption is reported.
+    let mut wheel_audit = tokio::time::interval(Duration::from_secs(2));
     let mut accessibility_rx = watchers::accessibility::spawn(Duration::from_millis(1200));
 
     // IPC server: the GUI connects here for device state + "apply now" commands.
@@ -184,8 +195,16 @@ async fn run(config: Config) {
     loop {
         tokio::select! {
             event = inventory_rx.recv(), if inventory_open => match event {
-                Some(watchers::inventory::InventoryEvent::Snapshot(inventories)) => {
-                    orchestrator.lock().await.refresh_inventory(&inventories);
+                Some(watchers::inventory::InventoryEvent::Snapshot { inventories, reapply }) => {
+                    let mut orch = orchestrator.lock().await;
+                    // A node woke from an idle HID++ nap this pass: the device
+                    // dropped its volatile settings while napping and the wake is
+                    // masked from the transition-based reapply by the ledger's
+                    // last-good replay, so re-apply them on this same refresh.
+                    if reapply {
+                        orch.reapply_volatile_on_next_refresh();
+                    }
+                    orch.refresh_inventory(&inventories);
                 }
                 Some(watchers::inventory::InventoryEvent::Unavailable) => {
                     orchestrator.lock().await.mark_inventory_unavailable();
@@ -205,6 +224,16 @@ async fn run(config: Config) {
             },
             Some(bundle) = app_rx.recv() => {
                 orchestrator.lock().await.set_current_app(bundle);
+            }
+            _ = wheel_audit.tick() => {
+                orchestrator.lock().await.audit_current_wheel();
+            }
+            Some(()) = wake_rx.recv() => {
+                // Device link (re-)established: it just reset its volatile
+                // settings. Heal the wheel now (read-gated, so a spurious wake
+                // costs one cheap read) rather than waiting for the audit tick.
+                tracing::debug!("device link-up notification — reapplying volatile settings");
+                orchestrator.lock().await.audit_current_wheel();
             }
             Some(granted) = accessibility_rx.recv() => {
                 if !granted {

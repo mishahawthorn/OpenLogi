@@ -28,6 +28,11 @@ use tracing::{debug, warn};
 /// under a second.
 const WRITE_BUDGET: Duration = Duration::from_secs(5);
 
+/// How many times a wheel-drift heal write is retried within one audit tick
+/// before deferring to the next. A drift episode coincides with the device
+/// being slow, so a single attempt often times out while a later one lands.
+const HEAL_ATTEMPTS: u8 = 3;
+
 /// Read the current DPI and supported DPI values on a background worker.
 ///
 /// This helper is intentionally blocking so GPUI callers can run it via
@@ -264,6 +269,7 @@ pub fn write_scroll_inversion_in_background(
     capture: Option<&CaptureChannel>,
     target: Option<DeviceRoute>,
     inverted: bool,
+    force: bool,
 ) {
     let Some(target) = target else {
         debug!(
@@ -288,8 +294,10 @@ pub fn write_scroll_inversion_in_background(
         let result = rt.block_on(async {
             tokio::time::timeout(WRITE_BUDGET, async {
                 match &shared {
-                    Some(shared) => openlogi_hid::set_scroll_inversion_on(shared, inverted).await,
-                    None => openlogi_hid::set_scroll_inversion(&target, inverted).await,
+                    Some(shared) => {
+                        openlogi_hid::set_scroll_inversion_on(shared, inverted, force).await
+                    }
+                    None => openlogi_hid::set_scroll_inversion(&target, inverted, force).await,
                 }
             })
             .await
@@ -308,6 +316,117 @@ pub fn write_scroll_inversion_in_background(
                 index,
                 inverted, "scroll inversion write timed out (device asleep/unresponsive)"
             ),
+        }
+    });
+}
+
+/// Volatile-settings drift audit + self-heal.
+///
+/// Reads the device's actual `0x2121` wheel mode on the capture channel; when
+/// it has diverged from the configured intent — the device silently reset its
+/// wheel to the firmware default (non-inverted + hi-res) after a HID++ nap /
+/// reconnect the software never observed, the confirmed root cause of "scroll
+/// reverses + goes fast during active use" — it forces a corrective write
+/// (Native + Low + the configured invert) so the wheel heals within one audit
+/// interval instead of needing a physical power-cycle.
+///
+/// Read-gated: the write fires *only* on real drift, never on a matching tick,
+/// so the steady-state cost is one cheap `0x2121` read and there is no periodic
+/// write to collide with active input (the jitter the earlier blanket-reassert
+/// caused). `reused=false` means no capture session held the device, so the
+/// read opened a transient channel.
+pub fn audit_wheel_drift_in_background(
+    capture: Option<&CaptureChannel>,
+    target: Option<DeviceRoute>,
+    want_inverted: bool,
+) {
+    let Some(target) = target else {
+        return;
+    };
+    let shared = reusable_channel(capture, &target);
+    let reused = shared.is_some();
+    std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                warn!(error = %e, "tokio runtime init failed; wheel audit skipped");
+                return;
+            }
+        };
+        let index = target.device_index();
+        let result = rt.block_on(async {
+            let state = tokio::time::timeout(WRITE_BUDGET, async {
+                match &shared {
+                    Some(shared) => openlogi_hid::get_scroll_state_on(shared).await,
+                    None => openlogi_hid::get_scroll_state(&target).await,
+                }
+            })
+            .await;
+            let Ok(Ok(state)) = state else {
+                return state;
+            };
+            let drift = state.inverted != want_inverted || state.hi_res || !state.native_target;
+            if drift {
+                warn!(
+                    index,
+                    reused,
+                    actual_inverted = state.inverted,
+                    want_inverted,
+                    hi_res = state.hi_res,
+                    native_target = state.native_target,
+                    "WHEEL DRIFT — device wheel reset to default; forcing corrective write"
+                );
+                // Lean single-write heal (Native + Low + configured invert),
+                // retried: a drift episode is exactly when the device is slow, so
+                // one attempt often times out even though a later one lands within
+                // the same episode (DPI/SmartShift reapplies were getting through
+                // alongside). Retry a few times before waiting for the next tick.
+                let mut healed = false;
+                for attempt in 1..=HEAL_ATTEMPTS {
+                    let heal = tokio::time::timeout(WRITE_BUDGET, async {
+                        match &shared {
+                            Some(shared) => {
+                                openlogi_hid::heal_scroll_state_on(shared, want_inverted).await
+                            }
+                            None => openlogi_hid::heal_scroll_state(&target, want_inverted).await,
+                        }
+                    })
+                    .await;
+                    match heal {
+                        Ok(Ok(())) => {
+                            warn!(index, attempt, "wheel drift healed");
+                            healed = true;
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            warn!(index, attempt, error = ?e, "wheel drift heal write failed");
+                            break;
+                        }
+                        Err(_) => {
+                            warn!(index, attempt, "wheel drift heal write timed out — retrying");
+                        }
+                    }
+                }
+                if !healed {
+                    warn!(index, "wheel drift heal exhausted retries — next audit tick will retry");
+                }
+            } else {
+                debug!(
+                    index,
+                    reused,
+                    inverted = state.inverted,
+                    "wheel audit: in sync"
+                );
+            }
+            Ok(Ok(state))
+        });
+        match result {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => debug!(index, reused, error = ?e, "wheel audit read failed"),
+            Err(_) => debug!(index, reused, "wheel audit read timed out"),
         }
     });
 }

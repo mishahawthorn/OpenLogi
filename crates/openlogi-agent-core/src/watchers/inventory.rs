@@ -34,8 +34,14 @@ const WAKE_GAP: Duration = Duration::from_secs(60);
 
 /// What the watcher tells the agent.
 pub enum InventoryEvent {
-    /// A completed enumeration — empty means "checked, no devices".
-    Snapshot(Vec<DeviceInventory>),
+    /// A completed enumeration — empty means "checked, no devices". `reapply`
+    /// is set when a node woke from an idle HID++ nap this pass (a ledger
+    /// recovery the last-good replay otherwise hides), so the agent re-applies
+    /// the volatile settings the device dropped while napping.
+    Snapshot {
+        inventories: Vec<DeviceInventory>,
+        reapply: bool,
+    },
     /// Enumeration has never succeeded and won't be treated as "still
     /// starting" any longer; without this the GUI would show its scanning
     /// state forever on a broken HID backend.
@@ -76,12 +82,15 @@ impl WatchState {
     ///   retrying and a later success recovers.
     fn classify(
         &mut self,
-        result: Result<Vec<DeviceInventory>, openlogi_hid::InventoryError>,
+        result: Result<(Vec<DeviceInventory>, bool), openlogi_hid::InventoryError>,
     ) -> Option<InventoryEvent> {
         match result {
-            Ok(inv) => {
+            Ok((inventories, reapply)) => {
                 self.succeeded = true;
-                Some(InventoryEvent::Snapshot(inv))
+                Some(InventoryEvent::Snapshot {
+                    inventories,
+                    reapply,
+                })
             }
             Err(e) => {
                 warn!(error = ?e, "enumerate failed during watch tick — keeping last snapshot");
@@ -140,7 +149,7 @@ pub fn spawn(period: Duration) -> mpsc::UnboundedReceiver<InventoryEvent> {
                     }
                 }
                 last_tick = now;
-                let result = rt.block_on(enumerator.enumerate());
+                let result = rt.block_on(enumerator.enumerate_with_recovery());
                 if let Some(event) = state.classify(result)
                     && worker_tx.send(event).is_err()
                 {
@@ -179,8 +188,8 @@ mod tests {
         // A genuine "checked, nothing there" still propagates as a disconnect —
         // the resilience must not swallow a real empty.
         assert!(matches!(
-            state.classify(Ok(vec![])),
-            Some(InventoryEvent::Snapshot(snap)) if snap.is_empty()
+            state.classify(Ok((vec![], false))),
+            Some(InventoryEvent::Snapshot { inventories, .. }) if inventories.is_empty()
         ));
         assert!(state.succeeded);
     }
@@ -190,8 +199,8 @@ mod tests {
         let mut state = WatchState::default();
         // A good tick first, so there is a last-known-good set to preserve.
         assert!(matches!(
-            state.classify(Ok(vec![])),
-            Some(InventoryEvent::Snapshot(_))
+            state.classify(Ok((vec![], false))),
+            Some(InventoryEvent::Snapshot { .. })
         ));
         // Then transient enumerate failures emit nothing — the agent keeps the
         // last snapshot instead of flapping to "No devices" (#218).
@@ -215,8 +224,8 @@ mod tests {
         assert!(state.classify(Err(enumerate_failed())).is_none());
         // …and a later success recovers with a live snapshot.
         assert!(matches!(
-            state.classify(Ok(vec![])),
-            Some(InventoryEvent::Snapshot(_))
+            state.classify(Ok((vec![], false))),
+            Some(InventoryEvent::Snapshot { .. })
         ));
     }
 }
