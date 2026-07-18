@@ -37,7 +37,7 @@ use openlogi_agent_core::{hook_runtime, watchers};
 use openlogi_core::config::Config;
 use openlogi_hook::Hook;
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::server::AgentServer;
@@ -155,6 +155,10 @@ async fn run(config: Config) {
     // wheel) needs no Accessibility permission — start it up front. It reads the
     // shared maps and dispatches bound actions itself; the two pairing flags let
     // it release its capture session while a pairing session owns the receiver.
+    // The capture session signals here the instant it sees a `0x41` device
+    // link-up — the edge on which the firmware drops its volatile settings — so
+    // the wheel is corrected immediately instead of waiting for the audit tick.
+    let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     watchers::gesture::spawn(
         shared.hook_maps.clone(),
         shared.gesture_bindings.clone(),
@@ -162,6 +166,7 @@ async fn run(config: Config) {
         shared.capture_channel.clone(),
         shared.thumbwheel_sensitivity.clone(),
         shared.receiver_access.clone(),
+        wake_tx,
     );
 
     let mut inventory_rx = watchers::inventory::spawn(Duration::from_secs(2));
@@ -219,6 +224,10 @@ async fn run(config: Config) {
                 orchestrator.lock().await.set_current_app(bundle);
             }
             _ = wheel_audit.tick() => {
+                orchestrator.lock().await.audit_current_wheel();
+            }
+            Some(()) = wake_rx.recv() => {
+                debug!("device link-up — re-applying the configured wheel mode");
                 orchestrator.lock().await.audit_current_wheel();
             }
             Some(granted) = accessibility_rx.recv() => {

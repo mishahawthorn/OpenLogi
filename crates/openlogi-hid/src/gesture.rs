@@ -47,7 +47,24 @@ pub enum CapturedInput {
     /// wheel's `diverted_res` increments. Emitted only while the wheel is
     /// diverted to capture its click.
     Scroll(i16),
+    /// The device's wireless link was (re-)established — a `0x41`
+    /// device-connection notification with the link-established bit set,
+    /// observed on this session's channel.
+    ///
+    /// The firmware resets its volatile HID++ settings (wheel mode, SmartShift)
+    /// across that edge, and on a Unifying receiver the enumeration poll can
+    /// miss it entirely, so this is the earliest and most reliable cue to
+    /// re-apply them.
+    DeviceLinkUp,
 }
+
+/// HID++ 1.0 sub-id — carried in the v2.0 message's `feature_index` slot for a
+/// receiver notification — for a device-connection event.
+const DEVICE_CONNECTION_NOTIFICATION: u8 = 0x41;
+
+/// Bit set in a `0x41` notification's first payload byte when the wireless link
+/// is *not* established. Clear means the device just came online.
+const LINK_NOT_ESTABLISHED: u8 = 1 << 6;
 
 /// Why a capture session could not start (or had to stop).
 #[derive(Debug, Error)]
@@ -130,6 +147,21 @@ pub async fn run_capture_session(
                 return;
             }
             let msg = v20::Message::from(raw);
+            // The receiver re-broadcasts a `0x41` for this device the moment its
+            // link comes back up — which is exactly when the firmware has
+            // dropped the volatile settings. Surface it so the agent re-applies
+            // immediately rather than waiting for an enumeration poll that may
+            // never observe the gap at all.
+            {
+                let header = msg.header();
+                if header.feature_index == DEVICE_CONNECTION_NOTIFICATION
+                    && header.device_index == device_index
+                    && msg.extend_payload()[0] & LINK_NOT_ESTABLISHED == 0
+                {
+                    let _ = sink.send(CapturedInput::DeviceLinkUp);
+                    return;
+                }
+            }
             if let Some(idx) = reprog_index
                 && let Some(event) = reprog_controls::decode_event(&msg, device_index, idx)
             {
