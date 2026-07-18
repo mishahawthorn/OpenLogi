@@ -412,6 +412,187 @@ pub fn set_lighting_in_background(target: Option<DeviceRoute>, lighting: &Lighti
     });
 }
 
+/// How many times a wheel-drift correction is retried within one audit before
+/// deferring to the next. A drift episode coincides with the device being slow,
+/// so a single attempt often times out while a later one lands.
+const HEAL_ATTEMPTS: u8 = 3;
+
+/// Read the device's actual `0x2121` wheel mode and, only when it has drifted
+/// from the configured one, write it back.
+///
+/// The reconnect-shaped re-apply triggers ([`crate::orchestrator`]'s
+/// `reapply_targets`) cannot see every reset on a Unifying receiver: the node
+/// ledger's health is the *receiver's* pairing-count register, which answers
+/// even while the paired device naps, and `online` is derived from a device
+/// probe whose capabilities are cache-served for `REFRESH_TICKS`. A nap shorter
+/// than that cache window therefore produces no offline→online edge at all,
+/// while the firmware has already reset the wheel to its default (non-inverted,
+/// hi-res) — the mouse scrolls backwards and fast until something re-applies.
+/// This audit is trigger-independent: it compares hardware against config and
+/// heals the difference regardless of why it drifted.
+///
+/// Read-gated: the write fires only on real drift, so steady state costs one
+/// cheap read and no periodic write collides with active input.
+pub fn audit_wheel_drift_in_background(
+    capture: Option<&CaptureChannel>,
+    target: Option<DeviceRoute>,
+    want_resolution: Option<ScrollResolution>,
+    want_inverted: Option<bool>,
+) {
+    let Some(target) = target else {
+        return;
+    };
+    if want_resolution.is_none() && want_inverted.is_none() {
+        return;
+    }
+    let capture_slot = capture.cloned();
+    let shared = reusable_channel(capture, &target);
+    std::thread::spawn(move || {
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(e) => {
+                warn!(error = %e, "tokio runtime init failed; wheel audit skipped");
+                return;
+            }
+        };
+        let index = target.device_index();
+        let result = rt.block_on(async {
+            let mut shared = shared;
+            let mut mode = read_wheel_mode(shared.as_ref(), &target).await;
+            // A capture session's channel can park on a wedged handle without
+            // the session exiting, leaving a dead `SharedChannel` in the shared
+            // slot. Every later read and write reuses it and times out, so the
+            // agent goes permanently deaf — the wheel stays reset while the
+            // device is still perfectly reachable on a fresh channel, and only
+            // an agent restart recovers. Drop the poisoned slot and retry once
+            // transiently, so other writers stop reusing the dead channel too.
+            if shared.is_some() && !matches!(mode, Ok(Ok(_))) {
+                warn!(
+                    index,
+                    "wheel audit failed on the capture channel — dropping the poisoned \
+                     channel and retrying on a fresh one"
+                );
+                if let Some(slot) = capture_slot.as_ref()
+                    && let Ok(mut guard) = slot.write()
+                {
+                    *guard = None;
+                }
+                shared = None;
+                mode = read_wheel_mode(None, &target).await;
+            }
+            let Ok(Ok(mode)) = mode else {
+                return mode;
+            };
+
+            let drifted = mode.target != openlogi_hid::ScrollReportingTarget::Native
+                || want_inverted.is_some_and(|want| mode.inverted != want)
+                || want_resolution.is_some_and(|want| mode.resolution != want);
+            if !drifted {
+                debug!(index, ?mode, "wheel audit: in sync");
+                return Ok(Ok(mode));
+            }
+            warn!(
+                index,
+                ?mode,
+                ?want_resolution,
+                ?want_inverted,
+                "WHEEL DRIFT — device wheel reset from its configured mode; correcting"
+            );
+            // A drift episode is exactly when the device is slow to answer, so a
+            // single attempt often times out even though a later one lands.
+            for attempt in 1..=HEAL_ATTEMPTS {
+                let heal = tokio::time::timeout(
+                    WRITE_BUDGET,
+                    write_wheel_mode(shared.as_ref(), &target, want_resolution, want_inverted),
+                )
+                .await;
+                match heal {
+                    Ok(Ok(())) => {
+                        warn!(index, attempt, "wheel drift corrected");
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        warn!(index, attempt, error = ?e, "wheel drift correction failed");
+                        break;
+                    }
+                    Err(_) if attempt == HEAL_ATTEMPTS => {
+                        warn!(
+                            index,
+                            "wheel drift correction timed out — next audit will retry"
+                        );
+                    }
+                    Err(_) => debug!(
+                        index,
+                        attempt, "wheel drift correction timed out — retrying"
+                    ),
+                }
+            }
+            Ok(Ok(mode))
+        });
+        // A read that keeps failing means the wheel cannot be healed at all,
+        // which is precisely the silent failure that hid a permanently-deaf
+        // agent — it must be visible at the default log level.
+        match result {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => warn!(index, error = ?e, "wheel audit read failed — wheel left unhealed"),
+            Err(_) => warn!(index, "wheel audit read timed out — wheel left unhealed"),
+        }
+    });
+}
+
+/// Read the wheel mode, over the capture channel when one is usable.
+async fn read_wheel_mode(
+    shared: Option<&SharedChannel>,
+    target: &DeviceRoute,
+) -> Result<Result<openlogi_hid::ScrollWheelMode, WriteError>, tokio::time::error::Elapsed> {
+    tokio::time::timeout(WRITE_BUDGET, async {
+        match shared {
+            Some(shared) => openlogi_hid::get_scroll_wheel_mode_on(shared).await,
+            None => openlogi_hid::get_scroll_wheel_mode(target).await,
+        }
+    })
+    .await
+}
+
+/// Write back whichever wheel fields are configured, normalizing reporting to
+/// native HID. Mirrors [`write_scroll_wheel_mode_in_background`]'s field
+/// gating, but awaited so the audit can retry it.
+async fn write_wheel_mode(
+    shared: Option<&SharedChannel>,
+    target: &DeviceRoute,
+    resolution: Option<ScrollResolution>,
+    inverted: Option<bool>,
+) -> Result<(), WriteError> {
+    match (resolution, inverted, shared) {
+        (Some(resolution), Some(inverted), Some(shared)) => {
+            openlogi_hid::set_scroll_wheel_mode_on(shared, resolution, inverted)
+                .await
+                .map(|_| ())
+        }
+        (Some(resolution), Some(inverted), None) => {
+            openlogi_hid::set_scroll_wheel_mode(target, resolution, inverted)
+                .await
+                .map(|_| ())
+        }
+        (Some(resolution), None, Some(shared)) => {
+            openlogi_hid::set_scroll_resolution_on(shared, resolution)
+                .await
+                .map(|_| ())
+        }
+        (Some(resolution), None, None) => openlogi_hid::set_scroll_resolution(target, resolution)
+            .await
+            .map(|_| ()),
+        (None, Some(inverted), Some(shared)) => {
+            openlogi_hid::set_scroll_inversion_on(shared, inverted).await
+        }
+        (None, Some(inverted), None) => openlogi_hid::set_scroll_inversion(target, inverted).await,
+        (None, None, _) => Ok(()),
+    }
+}
+
 /// Resolve a [`Lighting`] config to an `(r, g, b)` triple: the configured
 /// colour scaled by brightness, or black when lighting is off.
 fn lighting_rgb(lighting: &Lighting) -> (u8, u8, u8) {

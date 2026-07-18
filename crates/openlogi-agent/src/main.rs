@@ -167,6 +167,10 @@ async fn run(config: Config) {
     let mut inventory_rx = watchers::inventory::spawn(Duration::from_secs(2));
     let mut app_rx = watchers::foreground_app::spawn(Duration::from_secs(1));
     let mut accessibility_rx = watchers::accessibility::spawn(Duration::from_millis(1200));
+    // Backstop for the link-up signal: a wheel reset that produces no
+    // notification (or arrives while no capture session is attached) is still
+    // caught within one tick. Read-gated, so a matching tick costs one read.
+    let mut wheel_audit = tokio::time::interval(Duration::from_secs(2));
 
     // IPC server: the GUI connects here for device state + "apply now" commands.
     // The endpoint (Unix socket / Windows named pipe) is resolved inside
@@ -213,6 +217,9 @@ async fn run(config: Config) {
             },
             Some(bundle) = app_rx.recv() => {
                 orchestrator.lock().await.set_current_app(bundle);
+            }
+            _ = wheel_audit.tick() => {
+                orchestrator.lock().await.audit_current_wheel();
             }
             Some(granted) = accessibility_rx.recv() => {
                 if !granted {

@@ -17,7 +17,7 @@ use std::sync::{Arc, RwLock};
 use openlogi_core::config::{Config, ScrollResolution};
 use openlogi_core::device::{Capabilities, DeviceInventory};
 use openlogi_hid::{CaptureChannel, DeviceRoute};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::DpiCycleState;
 use crate::bindings::{bindings_for, gesture_bindings_for, oshook_gestures_for};
@@ -236,6 +236,61 @@ impl Orchestrator {
     /// already online), so the per-device transition triggers never fire.
     pub fn reapply_volatile_on_next_refresh(&mut self) {
         self.reapply_all_next_refresh = true;
+    }
+
+    /// Compare the selected device's live `0x2121` wheel mode against config and
+    /// correct it if it drifted, independent of any reconnect trigger.
+    ///
+    /// [`reapply_targets`] only fires on an observable reconnect shape, and on a
+    /// Unifying receiver a device can reset its volatile wheel mode without
+    /// producing one: the ledger's health is the receiver's own register, and
+    /// `online` rides a device-probe cache that outlives a short nap. See
+    /// [`crate::hardware::audit_wheel_drift_in_background`].
+    pub fn audit_current_wheel(&self) {
+        let Some(dev) = self.devices.get(self.current) else {
+            // Devices are admitted only once `model_info` resolves, so a single
+            // bad probe can evict a reachable device and silently disable
+            // healing until it resolves again. Never fail this silently.
+            debug!(
+                devices = self.devices.len(),
+                current = self.current,
+                "wheel audit skipped — no device at the selected index"
+            );
+            return;
+        };
+        let Some(route) = dev.route.clone() else {
+            debug!(key = %dev.config_key, "wheel audit skipped — device has no HID++ route");
+            return;
+        };
+        let key = &dev.config_key;
+        // Deliberately not gated on `dev.online`: it is derived from the same
+        // cached probe that masks a nap, so trusting it is what let a drifted
+        // wheel sit uncorrected. An unreachable device just fails the read.
+        let (resolution, inverted) = match dev.capabilities {
+            // Capabilities are cache-served and absent while a device is still
+            // being probed. When unknown, attempt anyway — an unsupported
+            // device answers `FeatureUnsupported` once, which is far cheaper
+            // than never healing a supported one.
+            None => (
+                self.config.scroll_resolution(key),
+                Some(self.config.invert_scroll(key)),
+            ),
+            Some(capabilities) => (
+                capabilities
+                    .hires_wheel
+                    .then(|| self.config.scroll_resolution(key))
+                    .flatten(),
+                capabilities
+                    .scroll_inversion
+                    .then(|| self.config.invert_scroll(key)),
+            ),
+        };
+        crate::hardware::audit_wheel_drift_in_background(
+            Some(&self.shared.capture_channel),
+            Some(route),
+            resolution,
+            inverted,
+        );
     }
 
     /// Push the persisted volatile settings (lighting, sensor DPI, SmartShift,
