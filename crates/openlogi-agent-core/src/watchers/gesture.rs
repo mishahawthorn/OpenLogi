@@ -47,6 +47,16 @@ pub type ThumbwheelSensitivity = Arc<AtomicI32>;
 /// It also paces the respawn of a session that ended on its own (see `manage`).
 const TARGET_POLL: Duration = Duration::from_secs(1);
 
+/// Minimum gap between capture-session re-arms triggered by a device link-up.
+///
+/// Control diversion is volatile: the firmware drops it across the same reset
+/// that clears the wheel mode, so a re-established link leaves the gesture
+/// button undiverted (back to its native behaviour) while this session still
+/// believes it is armed — nothing else ever restarts it. Re-arming on link-up
+/// restores it, but a flapping link can emit link-ups every few seconds, and
+/// each re-arm re-walks the control table; this bounds that churn.
+const REARM_DEBOUNCE: Duration = Duration::from_secs(10);
+
 /// Idle gap after which a partly-accumulated *custom* wheel action is forgotten,
 /// so slow intermittent nudges don't eventually cross the threshold.
 const ACTION_DECAY: Duration = Duration::from_millis(300);
@@ -143,6 +153,33 @@ fn should_rearm(done_epoch: u64, live_epoch: u64, has_target: bool) -> bool {
     done_epoch == live_epoch && has_target
 }
 
+/// Drop the running capture session after a device link-up so the next tick
+/// re-arms its control diversions, unless one was re-armed too recently.
+///
+/// The firmware clears control diversion across the reset that re-establishes
+/// the link, so the gesture button falls back to its native behaviour while
+/// this session still believes it is armed — its target is unchanged and it
+/// never exited, so no other path restarts it. Taking `now` keeps the debounce
+/// testable.
+fn rearm_after_link_up(
+    stop: &mut Option<oneshot::Sender<()>>,
+    current: &mut Option<(DeviceRoute, bool, bool)>,
+    last_rearm: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if last_rearm.is_some_and(|at| now.saturating_duration_since(at) < REARM_DEBOUNCE) {
+        return false;
+    }
+    *last_rearm = Some(now);
+    if let Some(stop) = stop.take() {
+        let _ = stop.send(());
+    }
+    if current.take().is_some() {
+        debug!("device link-up — re-arming the capture session's diverts");
+    }
+    true
+}
+
 /// Keep one capture session alive for the active device, restarting it when the
 /// device or the thumb-wheel arming changes, and dispatch incoming inputs. Runs
 /// for the lifetime of the process.
@@ -161,6 +198,8 @@ async fn manage(
     let mut stop: Option<oneshot::Sender<()>> = None;
     let mut ticker = tokio::time::interval(TARGET_POLL);
     let mut accumulators = WheelAccumulators::default();
+    // When the capture session was last re-armed after a link-up (see REARM_DEBOUNCE).
+    let mut last_rearm: Option<Instant> = None;
     // Capture sessions run as detached tasks, so an unexpected exit (a transient
     // HID++ read error, a sleep-wake glitch, brief radio loss) would otherwise go
     // unnoticed: the tick below only restarts on a *changed* target, so a session
@@ -180,6 +219,7 @@ async fn manage(
                 // rather than dispatching it as a bound action.
                 if matches!(input, CapturedInput::DeviceLinkUp) {
                     let _ = wake_tx.send(());
+                    rearm_after_link_up(&mut stop, &mut current, &mut last_rearm, Instant::now());
                     continue;
                 }
                 dispatch(
@@ -590,6 +630,57 @@ mod tests {
             ),
             WheelOutput::Idle
         );
+    }
+
+    #[test]
+    fn link_up_rearms_then_debounces() {
+        let now = Instant::now();
+        let mut stop = None;
+        let mut current = Some((
+            DeviceRoute::Bolt {
+                receiver_uid: "AA00".into(),
+                slot: 1,
+            },
+            false,
+            true,
+        ));
+        let mut last_rearm = None;
+        // First link-up drops the session so the next tick re-arms its diverts.
+        assert!(rearm_after_link_up(
+            &mut stop,
+            &mut current,
+            &mut last_rearm,
+            now
+        ));
+        assert!(current.is_none());
+        // A flapping link can emit link-ups seconds apart; re-walking the control
+        // table each time is churn, so the debounce swallows them.
+        let mut current = Some((
+            DeviceRoute::Bolt {
+                receiver_uid: "AA00".into(),
+                slot: 1,
+            },
+            false,
+            true,
+        ));
+        assert!(!rearm_after_link_up(
+            &mut stop,
+            &mut current,
+            &mut last_rearm,
+            now + REARM_DEBOUNCE.saturating_sub(Duration::from_millis(1))
+        ));
+        assert!(
+            current.is_some(),
+            "the debounced link-up must not drop the session"
+        );
+        // Past the debounce it re-arms again.
+        assert!(rearm_after_link_up(
+            &mut stop,
+            &mut current,
+            &mut last_rearm,
+            now + REARM_DEBOUNCE
+        ));
+        assert!(current.is_none());
     }
 
     #[test]
