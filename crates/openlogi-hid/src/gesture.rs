@@ -121,13 +121,22 @@ pub async fn run_capture_session(
         .await?
         .ok_or(GestureError::DeviceNotFound)?;
     let device_index = route.device_index();
-    let armed = arm_controls(
-        &chan,
-        device_index,
-        capture_thumbwheel,
-        divert_gesture_button,
-    )
-    .await?;
+    // The control-table walk resolves 0x1b04's index and then reads every control
+    // through it. A device transaction interleaved with that sequence returns the
+    // wrong feature index, so the walk reads another feature's data, finds no
+    // gesture control, and the session arms with nothing diverted. See
+    // `crate::device_lock`.
+    let armed = {
+        let lock = crate::device_lock::for_route(&route);
+        let _guard = lock.lock().await;
+        arm_controls(
+            &chan,
+            device_index,
+            capture_thumbwheel,
+            divert_gesture_button,
+        )
+        .await?
+    };
 
     // Publish this device's open channel so DPI/SmartShift writes reuse it
     // instead of opening their own. Cleared on the way out.
@@ -254,14 +263,29 @@ async fn arm_controls(
     let mut reprog: Option<(ReprogControlsV4, u8)> = None;
     let mut gesture_diverted = false;
     let mut dpi_cids: Vec<u16> = Vec::new();
-    if let Some(info) = device
+    let reprog_feature = device
         .root()
         .get_feature(reprog_controls::FEATURE_ID)
         .await
-        .map_err(|e| GestureError::Hidpp(format!("{e:?}")))?
-    {
+        .map_err(|e| GestureError::Hidpp(format!("{e:?}")))?;
+    if reprog_feature.is_none() {
+        debug!(slot, "0x1b04 absent from the root feature table this arm");
+    }
+    if let Some(info) = reprog_feature {
         let rc = ReprogControlsV4::new(Arc::clone(chan), slot, info.index);
         let controls = enumerate_controls(&rc).await?;
+        debug!(
+            slot,
+            feature_index = info.index,
+            controls = controls.len(),
+            has_gesture_cid = controls
+                .iter()
+                .any(|c| c.cid == reprog_controls::GESTURE_BUTTON_CID),
+            gesture_raw_xy = controls
+                .iter()
+                .any(|c| c.cid == reprog_controls::GESTURE_BUTTON_CID && c.supports_raw_xy()),
+            "0x1b04 control table read"
+        );
 
         // Only divert the gesture button when it owns the gesture role; otherwise
         // leave it native (a non-owner HID++ control must not be captured-and-dropped).

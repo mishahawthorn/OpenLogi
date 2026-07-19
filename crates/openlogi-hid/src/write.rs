@@ -58,6 +58,12 @@ where
     F: FnOnce(Arc<HidppChannel>) -> Fut,
     Fut: std::future::Future<Output = Result<T, WriteError>>,
 {
+    // Held across the whole closure: these operations resolve a feature index
+    // and then call into that feature, and interleaving those steps with another
+    // device transaction returns each caller the other's answer. See
+    // `crate::device_lock`.
+    let lock = crate::device_lock::for_route(route);
+    let _guard = lock.lock().await;
     match open_route_channel(route).await? {
         Some(channel) => f(channel).await,
         None => Err(WriteError::DeviceNotFound),

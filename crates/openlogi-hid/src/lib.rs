@@ -10,6 +10,7 @@
 #![deny(rustdoc::bare_urls)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
+mod device_lock;
 mod mappings;
 mod node_ledger;
 mod route;
